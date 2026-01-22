@@ -87,6 +87,7 @@ func runGenerator(ctx context.Context) error {
 				fmt.Println(" fail.")
 				fmt.Fprintf(os.Stderr, "failed to fill %s/%s: %s\n", methodTest.Name, test.Name, err)
 				fails++
+				handler.Close()
 				continue
 			}
 			fmt.Println("  done.")

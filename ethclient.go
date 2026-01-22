@@ -9,6 +9,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -25,6 +27,24 @@ func newEthclientHandler(addr string) (*ethclientHandler, error) {
 	httpClient := rpc.WithHTTPClient(&http.Client{Transport: rt})
 	ctx := context.Background()
 	rpcClient, err := rpc.DialOptions(ctx, addr, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	return &ethclientHandler{
+		rpc:       rpcClient,
+		logFile:   nil,
+		transport: rt,
+	}, nil
+}
+
+func newAuthEthclientHandler(addr string, jwtSecret []byte) (*ethclientHandler, error) {
+	rt := &loggingRoundTrip{
+		inner: http.DefaultTransport,
+	}
+	httpClient := rpc.WithHTTPClient(&http.Client{Transport: rt})
+	auth := node.NewJWTAuth(common.BytesToHash(jwtSecret))
+	ctx := context.Background()
+	rpcClient, err := rpc.DialOptions(ctx, addr, httpClient, rpc.WithHTTPAuth(auth))
 	if err != nil {
 		return nil, err
 	}

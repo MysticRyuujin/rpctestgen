@@ -2,11 +2,12 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -24,6 +25,12 @@ type Client interface {
 
 	// HttpAddr returns the address where the client is serving JSON-RPC.
 	HttpAddr() string
+
+	// AuthAddr returns the address where the client is serving authenticated JSON-RPC.
+	AuthAddr() string
+
+	// JWTSecret returns the JWT secret for authenticated endpoints.
+	JWTSecret() []byte
 
 	// Close closes the client.
 	Close() error
@@ -84,13 +91,7 @@ func newGethClient(ctx context.Context, geth string, chaindir string, verbose bo
 		return nil, err
 	}
 
-	jwt := make([]byte, 32)
-	rand.Read(jwt)
-	if err := os.WriteFile(fmt.Sprintf("%s/jwt.hex", tmp), []byte(hexutil.Encode(jwt)), 0600); err != nil {
-		return nil, err
-	}
-
-	g := &gethClient{path: geth, workdir: tmp, jwt: jwt, fcu: fcuRequest}
+	g := &gethClient{path: geth, workdir: tmp, jwt: nil, fcu: fcuRequest}
 	return g, nil
 }
 
@@ -107,11 +108,12 @@ func (g *gethClient) Start(ctx context.Context, verbose bool) error {
 			"--gcmode=archive",
 			"--nodiscover",
 			"--http",
-			"--http.api=admin,eth,debug,net",
+			"--http.api=admin,eth,debug,net,testing",
 			fmt.Sprintf("--http.addr=%s", HOST),
 			fmt.Sprintf("--http.port=%s", PORT),
+			fmt.Sprintf("--authrpc.addr=%s", HOST),
 			fmt.Sprintf("--authrpc.port=%s", AUTHPORT),
-			fmt.Sprintf("--authrpc.jwtsecret=%s", fmt.Sprintf("%s/jwt.hex", g.workdir)),
+			// authrpc needed for engine API (forkchoiceUpdated)
 		}
 	)
 	g.cmd = exec.CommandContext(ctx, g.path, options...)
@@ -128,6 +130,29 @@ func (g *gethClient) Start(ctx context.Context, verbose bool) error {
 // AfterStart is called after the client has been fully started.
 // We send a forkchoiceUpdatedV2 request to the engine to trigger a post-merge forkchoice.
 func (g *gethClient) AfterStart(ctx context.Context) error {
+	// Read JWT secret from the file that geth generated
+	// Wait for geth to create the file (it generates it on startup)
+	jwtPath := fmt.Sprintf("%s/geth/jwtsecret", g.workdir)
+	var jwtBytes []byte
+	var err error
+	for i := 0; i < 10; i++ {
+		jwtBytes, err = os.ReadFile(jwtPath)
+		if err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read JWT secret: %w", err)
+	}
+	// JWT secret file contains hex-encoded bytes, one per line
+	jwtHex := strings.TrimSpace(string(jwtBytes))
+	jwt, err := hexutil.Decode(jwtHex)
+	if err != nil {
+		return fmt.Errorf("failed to decode JWT secret: %w", err)
+	}
+	g.jwt = jwt
+
 	auth := node.NewJWTAuth(common.BytesToHash(g.jwt))
 	endpoint := fmt.Sprintf("http://%s:%s", HOST, AUTHPORT)
 	cl, err := rpc.DialOptions(ctx, endpoint, rpc.WithHTTPAuth(auth))
@@ -145,6 +170,30 @@ func (g *gethClient) AfterStart(ctx context.Context) error {
 // HttpAddr returns the address where the client is servering its JSON-RPC.
 func (g *gethClient) HttpAddr() string {
 	return fmt.Sprintf("http://%s:%s", HOST, PORT)
+}
+
+// AuthAddr returns the address where the client is serving authenticated JSON-RPC.
+func (g *gethClient) AuthAddr() string {
+	return fmt.Sprintf("http://%s:%s", HOST, AUTHPORT)
+}
+
+// JWTSecret returns the JWT secret for authenticated endpoints.
+func (g *gethClient) JWTSecret() []byte {
+	// If JWT hasn't been loaded yet, read it from the file
+	if g.jwt == nil {
+		jwtPath := fmt.Sprintf("%s/geth/jwtsecret", g.workdir)
+		jwtBytes, err := os.ReadFile(jwtPath)
+		if err != nil {
+			return nil
+		}
+		jwtHex := strings.TrimSpace(string(jwtBytes))
+		jwt, err := hexutil.Decode(jwtHex)
+		if err != nil {
+			return nil
+		}
+		g.jwt = jwt
+	}
+	return g.jwt
 }
 
 // Close closes the client.

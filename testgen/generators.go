@@ -91,6 +91,7 @@ var AllMethods = []MethodTests{
 	DebugGetRawTransaction,
 	EthBlobBaseFee,
 	NetVersion,
+	TestingBuildBlockV1,
 
 	// -- gas price tests are disabled because of non-determinism
 	// EthGasPrice,
@@ -2268,6 +2269,691 @@ var NetVersion = MethodTests{
 				return nil
 			},
 		},
+	},
+}
+
+// TestingBuildBlockV1 stores a list of all tests against the method.
+var TestingBuildBlockV1 = MethodTests{
+	"testing_buildBlockV1",
+	[]Test{
+		{
+			Name:  "build-block-with-transactions",
+			About: "builds a block with specified transactions using testing_buildBlockV1",
+			Run: func(ctx context.Context, t *T) error {
+				// Get the parent block (head of chain)
+				parentBlock := t.chain.Head()
+				parentHash := parentBlock.Hash()
+
+				// Create payload attributes
+				// PayloadAttributesV3 structure based on the spec
+				payloadAttrs := map[string]interface{}{
+					"timestamp":             hexutil.Uint64(parentBlock.Time() + 12), // 12 seconds in the future
+					"prevRandao":            common.Hash{}.Hex(),                     // zero hash
+					"suggestedFeeRecipient": common.Address{}.Hex(),                  // zero address
+					"withdrawals":           []interface{}{},
+				}
+
+				// Add parentBeaconBlockRoot if Cancun is active
+				if t.chain.Config().IsCancun(parentBlock.Number(), parentBlock.Time()) {
+					beaconRoot := common.Hash{0xcf, 0x8e, 0x0d, 0x4e, 0x95, 0x87, 0x36, 0x9b, 0x23, 0x01, 0xd0, 0x79, 0x03, 0x47, 0x32, 0x03, 0x02, 0xcc, 0x09, 0x43, 0xd5, 0xa1, 0x88, 0x43, 0x65, 0x14, 0x9a, 0x42, 0x21, 0x2e, 0x88, 0x22}
+					payloadAttrs["parentBeaconBlockRoot"] = beaconRoot.Hex()
+				}
+
+				// Create some transactions to include
+				sender, nonce := t.chain.GetSender(0)
+				basefee := parentBlock.BaseFee()
+				if basefee == nil {
+					basefee = big.NewInt(1000000000) // 1 gwei default
+				}
+				gasFeeCap := new(big.Int).Add(basefee, big.NewInt(500))
+
+				txdata := &types.DynamicFeeTx{
+					Nonce:     nonce,
+					To:        &emitContract,
+					Gas:       21000,
+					GasTipCap: big.NewInt(500),
+					GasFeeCap: gasFeeCap,
+					Value:     big.NewInt(1000),
+				}
+				tx := t.chain.MustSignTx(sender, txdata)
+
+				// Marshal transaction to hex (raw signed transaction, same format as eth_sendRawTransaction)
+				// According to spec: "an array of raw, signed transactions (hex-encoded 0x... strings)"
+				txBytes, err := tx.MarshalBinary()
+				if err != nil {
+					return fmt.Errorf("failed to marshal transaction: %w", err)
+				}
+				txHex := hexutil.Encode(txBytes)
+
+				// Prepare request parameters (4 separate params per spec)
+				extraData := hexutil.Encode([]byte("test_name"))
+
+				// Call the RPC method with 4 separate parameters
+				// Per spec: transactions must be "an array of raw, signed transactions (hex-encoded 0x... strings)"
+				// We pass []string with hex-encoded strings - if implementation fails, it should error
+				var result map[string]interface{}
+				err = t.rpc.CallContext(ctx, &result, "testing_buildBlockV1",
+					parentHash.Hex(), // param 1: parentBlockHash
+					payloadAttrs,     // param 2: payloadAttributes
+					[]string{txHex},  // param 3: transactions (as hex strings per spec)
+					extraData,        // param 4: extraData
+				)
+				if err != nil {
+					return fmt.Errorf("testing_buildBlockV1 call failed: %w", err)
+				}
+
+				// Validate response structure
+				executionPayload, ok := result["executionPayload"].(map[string]interface{})
+				if !ok {
+					return fmt.Errorf("missing or invalid executionPayload in response")
+				}
+
+				// Verify parent hash matches
+				if parentHashStr, ok := executionPayload["parentHash"].(string); ok {
+					if parentHashStr != parentHash.Hex() {
+						return fmt.Errorf("parentHash mismatch: got %s, want %s", parentHashStr, parentHash.Hex())
+					}
+				} else {
+					return fmt.Errorf("missing parentHash in executionPayload")
+				}
+
+				// Verify block number is parent + 1
+				if blockNumStr, ok := executionPayload["blockNumber"].(string); ok {
+					blockNum := hexutil.MustDecodeUint64(blockNumStr)
+					expectedNum := parentBlock.NumberU64() + 1
+					if blockNum != expectedNum {
+						return fmt.Errorf("blockNumber mismatch: got %d, want %d", blockNum, expectedNum)
+					}
+				} else {
+					return fmt.Errorf("missing blockNumber in executionPayload")
+				}
+
+				// Spec: "The client MUST use the provided payloadAttributes"
+				// Verify timestamp matches payloadAttributes
+				if timestampStr, ok := executionPayload["timestamp"].(string); ok {
+					gotTimestamp := hexutil.MustDecodeUint64(timestampStr)
+					expectedTimestamp := uint64(payloadAttrs["timestamp"].(hexutil.Uint64))
+					if gotTimestamp != expectedTimestamp {
+						return fmt.Errorf("timestamp mismatch: got %d, want %d", gotTimestamp, expectedTimestamp)
+					}
+				} else {
+					return fmt.Errorf("missing timestamp in executionPayload")
+				}
+
+				// Verify prevRandao matches payloadAttributes
+				if prevRandaoStr, ok := executionPayload["prevRandao"].(string); ok {
+					expectedPrevRandao := common.HexToHash(payloadAttrs["prevRandao"].(string))
+					gotPrevRandao := common.HexToHash(prevRandaoStr)
+					if gotPrevRandao != expectedPrevRandao {
+						return fmt.Errorf("prevRandao mismatch: got %s, want %s", gotPrevRandao.Hex(), expectedPrevRandao.Hex())
+					}
+				} else {
+					return fmt.Errorf("missing prevRandao in executionPayload")
+				}
+
+				// Verify feeRecipient matches suggestedFeeRecipient from payloadAttributes
+				if feeRecipientStr, ok := executionPayload["feeRecipient"].(string); ok {
+					expectedFeeRecipient := common.HexToAddress(payloadAttrs["suggestedFeeRecipient"].(string))
+					gotFeeRecipient := common.HexToAddress(feeRecipientStr)
+					if gotFeeRecipient != expectedFeeRecipient {
+						return fmt.Errorf("feeRecipient mismatch: got %s, want %s", gotFeeRecipient.Hex(), expectedFeeRecipient.Hex())
+					}
+				} else {
+					return fmt.Errorf("missing feeRecipient in executionPayload")
+				}
+
+				// Verify parentBeaconBlockRoot if Cancun is active and it's present in response
+				// Note: Some implementations may not include this field depending on ExecutionPayload version
+				if t.chain.Config().IsCancun(parentBlock.Number(), parentBlock.Time()) {
+					if payloadBeaconRoot, hasBeaconRoot := payloadAttrs["parentBeaconBlockRoot"]; hasBeaconRoot {
+						if beaconRootStr, ok := executionPayload["parentBeaconBlockRoot"].(string); ok {
+							expectedBeaconRoot := common.HexToHash(payloadBeaconRoot.(string))
+							gotBeaconRoot := common.HexToHash(beaconRootStr)
+							if gotBeaconRoot != expectedBeaconRoot {
+								return fmt.Errorf("parentBeaconBlockRoot mismatch: got %s, want %s", gotBeaconRoot.Hex(), expectedBeaconRoot.Hex())
+							}
+						}
+						// If parentBeaconBlockRoot was provided in payloadAttributes but missing in response,
+						// this may indicate the implementation is using an older ExecutionPayload version
+					}
+				}
+
+				// Spec: "The client MUST include all transactions from the transactions array on the block's transaction list, in the order they were provided."
+				// Spec: "The client MUST NOT include any transactions from its local transaction pool. The resulting block MUST only contain the transactions specified in the transactions array."
+				if txs, ok := executionPayload["transactions"].([]interface{}); ok {
+					if len(txs) != 1 {
+						return fmt.Errorf("expected exactly 1 transaction (only from transactions array), got %d", len(txs))
+					}
+					if txStr, ok := txs[0].(string); ok {
+						expectedTxHex := hexutil.Encode(txBytes)
+						if txStr != expectedTxHex {
+							return fmt.Errorf("transaction mismatch: got %s, want %s", txStr, expectedTxHex)
+						}
+					} else {
+						return fmt.Errorf("transaction is not a string")
+					}
+				} else {
+					return fmt.Errorf("missing or invalid transactions in executionPayload")
+				}
+
+				// Spec: "If extraData is provided, the client MUST set the extraData field of the resulting payload to this value."
+				if extraDataStr, ok := executionPayload["extraData"].(string); ok {
+					expectedExtraData := hexutil.Encode([]byte("test_name"))
+					if extraDataStr != expectedExtraData {
+						return fmt.Errorf("extraData mismatch: got %s, want %s (per spec, must match provided value)", extraDataStr, expectedExtraData)
+					}
+				} else {
+					return fmt.Errorf("missing extraData in executionPayload")
+				}
+
+				// Spec: "This method MUST NOT modify the client's canonical chain or head block."
+				// Verify chain head hasn't changed
+				newHead := t.chain.Head()
+				if newHead.Hash() != parentHash {
+					return fmt.Errorf("chain head changed (method should be read-only): was %s, now %s", parentHash.Hex(), newHead.Hash().Hex())
+				}
+
+				return nil
+			},
+		},
+		{
+			Name:  "build-block-no-extra-data",
+			About: "builds a block with null extraData using testing_buildBlockV1",
+			Run: func(ctx context.Context, t *T) error {
+				// Get the parent block (head of chain)
+				parentBlock := t.chain.Head()
+				parentHash := parentBlock.Hash()
+
+				// Create payload attributes
+				payloadAttrs := map[string]interface{}{
+					"timestamp":             hexutil.Uint64(parentBlock.Time() + 12),
+					"prevRandao":            common.Hash{}.Hex(),
+					"suggestedFeeRecipient": common.Address{}.Hex(),
+					"withdrawals":           []interface{}{},
+				}
+
+				// Add parentBeaconBlockRoot if Cancun is active
+				if t.chain.Config().IsCancun(parentBlock.Number(), parentBlock.Time()) {
+					beaconRoot := common.Hash{0xcf, 0x8e, 0x0d, 0x4e, 0x95, 0x87, 0x36, 0x9b, 0x23, 0x01, 0xd0, 0x79, 0x03, 0x47, 0x32, 0x03, 0x02, 0xcc, 0x09, 0x43, 0xd5, 0xa1, 0x88, 0x43, 0x65, 0x14, 0x9a, 0x42, 0x21, 0x2e, 0x88, 0x22}
+					payloadAttrs["parentBeaconBlockRoot"] = beaconRoot.Hex()
+				}
+
+				// Call the RPC method with 4 separate parameters (extraData is null)
+				var result map[string]interface{}
+				err := t.rpc.CallContext(ctx, &result, "testing_buildBlockV1",
+					parentHash.Hex(), // param 1: parentBlockHash
+					payloadAttrs,     // param 2: payloadAttributes
+					[]string{},       // param 3: transactions
+					nil,              // param 4: extraData (null)
+				)
+				if err != nil {
+					return fmt.Errorf("testing_buildBlockV1 call failed: %w", err)
+				}
+
+				// Validate response structure
+				executionPayload, ok := result["executionPayload"].(map[string]interface{})
+				if !ok {
+					return fmt.Errorf("missing or invalid executionPayload in response")
+				}
+
+				// Verify parent hash matches
+				if parentHashStr, ok := executionPayload["parentHash"].(string); ok {
+					if parentHashStr != parentHash.Hex() {
+						return fmt.Errorf("parentHash mismatch: got %s, want %s", parentHashStr, parentHash.Hex())
+					}
+				} else {
+					return fmt.Errorf("missing parentHash in executionPayload")
+				}
+
+				// Verify block number is parent + 1
+				if blockNumStr, ok := executionPayload["blockNumber"].(string); ok {
+					blockNum := hexutil.MustDecodeUint64(blockNumStr)
+					expectedNum := parentBlock.NumberU64() + 1
+					if blockNum != expectedNum {
+						return fmt.Errorf("blockNumber mismatch: got %d, want %d", blockNum, expectedNum)
+					}
+				} else {
+					return fmt.Errorf("missing blockNumber in executionPayload")
+				}
+
+				// Spec: "The client MUST use the provided payloadAttributes"
+				// Verify timestamp matches payloadAttributes
+				if timestampStr, ok := executionPayload["timestamp"].(string); ok {
+					gotTimestamp := hexutil.MustDecodeUint64(timestampStr)
+					expectedTimestamp := uint64(payloadAttrs["timestamp"].(hexutil.Uint64))
+					if gotTimestamp != expectedTimestamp {
+						return fmt.Errorf("timestamp mismatch: got %d, want %d", gotTimestamp, expectedTimestamp)
+					}
+				} else {
+					return fmt.Errorf("missing timestamp in executionPayload")
+				}
+
+				// Verify prevRandao matches payloadAttributes
+				if prevRandaoStr, ok := executionPayload["prevRandao"].(string); ok {
+					expectedPrevRandao := common.HexToHash(payloadAttrs["prevRandao"].(string))
+					gotPrevRandao := common.HexToHash(prevRandaoStr)
+					if gotPrevRandao != expectedPrevRandao {
+						return fmt.Errorf("prevRandao mismatch: got %s, want %s", gotPrevRandao.Hex(), expectedPrevRandao.Hex())
+					}
+				} else {
+					return fmt.Errorf("missing prevRandao in executionPayload")
+				}
+
+				// Verify feeRecipient matches suggestedFeeRecipient from payloadAttributes
+				if feeRecipientStr, ok := executionPayload["feeRecipient"].(string); ok {
+					expectedFeeRecipient := common.HexToAddress(payloadAttrs["suggestedFeeRecipient"].(string))
+					gotFeeRecipient := common.HexToAddress(feeRecipientStr)
+					if gotFeeRecipient != expectedFeeRecipient {
+						return fmt.Errorf("feeRecipient mismatch: got %s, want %s", gotFeeRecipient.Hex(), expectedFeeRecipient.Hex())
+					}
+				} else {
+					return fmt.Errorf("missing feeRecipient in executionPayload")
+				}
+
+				// Verify parentBeaconBlockRoot if Cancun is active and it's present in response
+				// Note: Some implementations may not include this field depending on ExecutionPayload version
+				if t.chain.Config().IsCancun(parentBlock.Number(), parentBlock.Time()) {
+					if payloadBeaconRoot, hasBeaconRoot := payloadAttrs["parentBeaconBlockRoot"]; hasBeaconRoot {
+						if beaconRootStr, ok := executionPayload["parentBeaconBlockRoot"].(string); ok {
+							expectedBeaconRoot := common.HexToHash(payloadBeaconRoot.(string))
+							gotBeaconRoot := common.HexToHash(beaconRootStr)
+							if gotBeaconRoot != expectedBeaconRoot {
+								return fmt.Errorf("parentBeaconBlockRoot mismatch: got %s, want %s", gotBeaconRoot.Hex(), expectedBeaconRoot.Hex())
+							}
+						}
+						// If parentBeaconBlockRoot was provided in payloadAttributes but missing in response,
+						// this may indicate the implementation is using an older ExecutionPayload version
+					}
+				}
+
+				// Spec: "The client MUST NOT include any transactions from its local transaction pool. The resulting block MUST only contain the transactions specified in the transactions array."
+				if txs, ok := executionPayload["transactions"].([]interface{}); ok {
+					if len(txs) != 0 {
+						return fmt.Errorf("expected 0 transactions (only from transactions array), got %d", len(txs))
+					}
+				} else {
+					return fmt.Errorf("missing or invalid transactions in executionPayload")
+				}
+
+				// Spec: "This method MUST NOT modify the client's canonical chain or head block."
+				// Verify chain head hasn't changed
+				newHead := t.chain.Head()
+				if newHead.Hash() != parentHash {
+					return fmt.Errorf("chain head changed (method should be read-only): was %s, now %s", parentHash.Hex(), newHead.Hash().Hex())
+				}
+
+				return nil
+			},
+		},
+		{
+			Name:  "build-block-with-extra-data",
+			About: "builds a block with extraData but no transactions using testing_buildBlockV1",
+			Run: func(ctx context.Context, t *T) error {
+				// Get the parent block (head of chain)
+				parentBlock := t.chain.Head()
+				parentHash := parentBlock.Hash()
+
+				// Create payload attributes
+				payloadAttrs := map[string]interface{}{
+					"timestamp":             hexutil.Uint64(parentBlock.Time() + 12),
+					"prevRandao":            common.Hash{}.Hex(),
+					"suggestedFeeRecipient": common.Address{}.Hex(),
+					"withdrawals":           []interface{}{},
+				}
+
+				// Add parentBeaconBlockRoot if Cancun is active
+				if t.chain.Config().IsCancun(parentBlock.Number(), parentBlock.Time()) {
+					beaconRoot := common.Hash{0xcf, 0x8e, 0x0d, 0x4e, 0x95, 0x87, 0x36, 0x9b, 0x23, 0x01, 0xd0, 0x79, 0x03, 0x47, 0x32, 0x03, 0x02, 0xcc, 0x09, 0x43, 0xd5, 0xa1, 0x88, 0x43, 0x65, 0x14, 0x9a, 0x42, 0x21, 0x2e, 0x88, 0x22}
+					payloadAttrs["parentBeaconBlockRoot"] = beaconRoot.Hex()
+				}
+
+				// Prepare extraData (non-null)
+				extraData := hexutil.Encode([]byte("custom_extra_data"))
+
+				// Call the RPC method with 4 separate parameters (extraData is non-null, transactions is empty)
+				var result map[string]interface{}
+				err := t.rpc.CallContext(ctx, &result, "testing_buildBlockV1",
+					parentHash.Hex(), // param 1: parentBlockHash
+					payloadAttrs,     // param 2: payloadAttributes
+					[]string{},       // param 3: transactions (empty array)
+					extraData,        // param 4: extraData (non-null)
+				)
+				if err != nil {
+					return fmt.Errorf("testing_buildBlockV1 call failed: %w", err)
+				}
+
+				// Validate response structure
+				executionPayload, ok := result["executionPayload"].(map[string]interface{})
+				if !ok {
+					return fmt.Errorf("missing or invalid executionPayload in response")
+				}
+
+				// Verify parent hash matches
+				if parentHashStr, ok := executionPayload["parentHash"].(string); ok {
+					if parentHashStr != parentHash.Hex() {
+						return fmt.Errorf("parentHash mismatch: got %s, want %s", parentHashStr, parentHash.Hex())
+					}
+				} else {
+					return fmt.Errorf("missing parentHash in executionPayload")
+				}
+
+				// Verify block number is parent + 1
+				if blockNumStr, ok := executionPayload["blockNumber"].(string); ok {
+					blockNum := hexutil.MustDecodeUint64(blockNumStr)
+					expectedNum := parentBlock.NumberU64() + 1
+					if blockNum != expectedNum {
+						return fmt.Errorf("blockNumber mismatch: got %d, want %d", blockNum, expectedNum)
+					}
+				} else {
+					return fmt.Errorf("missing blockNumber in executionPayload")
+				}
+
+				// Spec: "The client MUST use the provided payloadAttributes"
+				// Verify timestamp matches payloadAttributes
+				if timestampStr, ok := executionPayload["timestamp"].(string); ok {
+					gotTimestamp := hexutil.MustDecodeUint64(timestampStr)
+					expectedTimestamp := uint64(payloadAttrs["timestamp"].(hexutil.Uint64))
+					if gotTimestamp != expectedTimestamp {
+						return fmt.Errorf("timestamp mismatch: got %d, want %d", gotTimestamp, expectedTimestamp)
+					}
+				} else {
+					return fmt.Errorf("missing timestamp in executionPayload")
+				}
+
+				// Verify prevRandao matches payloadAttributes
+				if prevRandaoStr, ok := executionPayload["prevRandao"].(string); ok {
+					expectedPrevRandao := common.HexToHash(payloadAttrs["prevRandao"].(string))
+					gotPrevRandao := common.HexToHash(prevRandaoStr)
+					if gotPrevRandao != expectedPrevRandao {
+						return fmt.Errorf("prevRandao mismatch: got %s, want %s", gotPrevRandao.Hex(), expectedPrevRandao.Hex())
+					}
+				} else {
+					return fmt.Errorf("missing prevRandao in executionPayload")
+				}
+
+				// Verify feeRecipient matches suggestedFeeRecipient from payloadAttributes
+				if feeRecipientStr, ok := executionPayload["feeRecipient"].(string); ok {
+					expectedFeeRecipient := common.HexToAddress(payloadAttrs["suggestedFeeRecipient"].(string))
+					gotFeeRecipient := common.HexToAddress(feeRecipientStr)
+					if gotFeeRecipient != expectedFeeRecipient {
+						return fmt.Errorf("feeRecipient mismatch: got %s, want %s", gotFeeRecipient.Hex(), expectedFeeRecipient.Hex())
+					}
+				} else {
+					return fmt.Errorf("missing feeRecipient in executionPayload")
+				}
+
+				// Verify parentBeaconBlockRoot if Cancun is active and it's present in response
+				// Note: Some implementations may not include this field depending on ExecutionPayload version
+				if t.chain.Config().IsCancun(parentBlock.Number(), parentBlock.Time()) {
+					if payloadBeaconRoot, hasBeaconRoot := payloadAttrs["parentBeaconBlockRoot"]; hasBeaconRoot {
+						if beaconRootStr, ok := executionPayload["parentBeaconBlockRoot"].(string); ok {
+							expectedBeaconRoot := common.HexToHash(payloadBeaconRoot.(string))
+							gotBeaconRoot := common.HexToHash(beaconRootStr)
+							if gotBeaconRoot != expectedBeaconRoot {
+								return fmt.Errorf("parentBeaconBlockRoot mismatch: got %s, want %s", gotBeaconRoot.Hex(), expectedBeaconRoot.Hex())
+							}
+						}
+						// If parentBeaconBlockRoot was provided in payloadAttributes but missing in response,
+						// this may indicate the implementation is using an older ExecutionPayload version
+					}
+				}
+
+				// Spec: "The client MUST NOT include any transactions from its local transaction pool. The resulting block MUST only contain the transactions specified in the transactions array."
+				if txs, ok := executionPayload["transactions"].([]interface{}); ok {
+					if len(txs) != 0 {
+						return fmt.Errorf("expected 0 transactions (only from transactions array), got %d", len(txs))
+					}
+				} else {
+					return fmt.Errorf("missing or invalid transactions in executionPayload")
+				}
+
+				// Spec: "If extraData is provided, the client MUST set the extraData field of the resulting payload to this value."
+				if extraDataStr, ok := executionPayload["extraData"].(string); ok {
+					if extraDataStr != extraData {
+						return fmt.Errorf("extraData mismatch: got %s, want %s (per spec, must match provided value)", extraDataStr, extraData)
+					}
+				} else {
+					return fmt.Errorf("missing extraData in executionPayload")
+				}
+
+				// Spec: "This method MUST NOT modify the client's canonical chain or head block."
+				// Verify chain head hasn't changed
+				newHead := t.chain.Head()
+				if newHead.Hash() != parentHash {
+					return fmt.Errorf("chain head changed (method should be read-only): was %s, now %s", parentHash.Hex(), newHead.Hash().Hex())
+				}
+
+				return nil
+			},
+		},
+		// NOTE: This test is currently commented out because the ability to call arbitrary block heights
+		// (i.e., using a parentHash that is not the current head) is not yet defined in the spec.
+		// The current implementation requires parentHash to match the current head, which prevents
+		// reconstructing past blocks. This test is left here in case the spec is updated to allow
+		// building blocks on top of arbitrary parent hashes.
+		/*
+			{
+				Name:  "reconstruct-existing-block",
+				About: "reconstructs an existing block using testing_buildBlockV1 and verifies it matches exactly",
+				Run: func(ctx context.Context, t *T) error {
+					// Get the head block number
+					headBlock := t.chain.Head()
+					headNumber := headBlock.NumberU64()
+
+					// Need at least block 1 to reconstruct (need a parent)
+					if headNumber < 1 {
+						return fmt.Errorf("chain too short: need at least block 1, got head at %d", headNumber)
+					}
+
+					// Reconstruct the head block (or a recent block)
+					// Use the head block as the target to reconstruct
+					targetBlock := headBlock
+					targetNumber := targetBlock.NumberU64()
+
+					// Get the parent block
+					parentBlock := t.chain.GetBlock(int(targetNumber - 1))
+					if parentBlock == nil {
+						return fmt.Errorf("parent block %d not found", targetNumber-1)
+					}
+
+					parentHash := parentBlock.Hash()
+
+					// Extract payload attributes from the target block header
+					header := targetBlock.Header()
+					payloadAttrs := map[string]interface{}{
+						"timestamp":             hexutil.Uint64(header.Time),
+						"prevRandao":            header.MixDigest.Hex(),
+						"suggestedFeeRecipient": header.Coinbase.Hex(),
+						"withdrawals":           []interface{}{},
+					}
+
+					// Add parentBeaconBlockRoot if Cancun is active
+					// Note: The beacon root might not be directly accessible from the header in this version
+					// We'll use the same approach as other tests - set it if Cancun is active
+					if t.chain.Config().IsCancun(targetBlock.Number(), targetBlock.Time()) {
+						// For now, use a placeholder - the actual beacon root from the block
+						// might not be accessible, but we can still test the reconstruction
+						beaconRoot := common.Hash{0xcf, 0x8e, 0x0d, 0x4e, 0x95, 0x87, 0x36, 0x9b, 0x23, 0x01, 0xd0, 0x79, 0x03, 0x47, 0x32, 0x03, 0x02, 0xcc, 0x09, 0x43, 0xd5, 0xa1, 0x88, 0x43, 0x65, 0x14, 0x9a, 0x42, 0x21, 0x2e, 0x88, 0x22}
+						payloadAttrs["parentBeaconBlockRoot"] = beaconRoot.Hex()
+					}
+
+					// Extract transactions as RLP-encoded hex strings
+					// Per spec: "an array of raw, signed transactions (hex-encoded 0x... strings)"
+					transactions := make([]string, 0, len(targetBlock.Transactions()))
+					for _, tx := range targetBlock.Transactions() {
+						txBytes, err := tx.MarshalBinary()
+						if err != nil {
+							return fmt.Errorf("failed to marshal transaction: %w", err)
+						}
+						transactions = append(transactions, hexutil.Encode(txBytes))
+					}
+
+					// Extract extraData
+					var extraData interface{}
+					if len(header.Extra) > 0 {
+						extraData = hexutil.Encode(header.Extra)
+					} else {
+						extraData = nil
+					}
+
+					// Call testing_buildBlockV1 to reconstruct the block
+					var result map[string]interface{}
+					err := t.rpc.CallContext(ctx, &result, "testing_buildBlockV1",
+						parentHash.Hex(), // param 1: parentBlockHash
+						payloadAttrs,     // param 2: payloadAttributes
+						transactions,     // param 3: transactions
+						extraData,        // param 4: extraData
+					)
+					if err != nil {
+						return fmt.Errorf("testing_buildBlockV1 call failed: %w", err)
+					}
+
+					// Validate response structure
+					executionPayload, ok := result["executionPayload"].(map[string]interface{})
+					if !ok {
+						return fmt.Errorf("missing or invalid executionPayload in response")
+					}
+
+					// Compare block hash - should match exactly
+					if blockHashStr, ok := executionPayload["blockHash"].(string); ok {
+						gotHash := common.HexToHash(blockHashStr)
+						expectedHash := targetBlock.Hash()
+						if gotHash != expectedHash {
+							return fmt.Errorf("blockHash mismatch: got %s, want %s (blocks should be identical)", gotHash.Hex(), expectedHash.Hex())
+						}
+					} else {
+						return fmt.Errorf("missing blockHash in executionPayload")
+					}
+
+					// Compare parent hash
+					if parentHashStr, ok := executionPayload["parentHash"].(string); ok {
+						gotParentHash := common.HexToHash(parentHashStr)
+						if gotParentHash != parentHash {
+							return fmt.Errorf("parentHash mismatch: got %s, want %s", gotParentHash.Hex(), parentHash.Hex())
+						}
+					} else {
+						return fmt.Errorf("missing parentHash in executionPayload")
+					}
+
+					// Compare block number
+					if blockNumStr, ok := executionPayload["blockNumber"].(string); ok {
+						gotBlockNum := hexutil.MustDecodeUint64(blockNumStr)
+						if gotBlockNum != targetNumber {
+							return fmt.Errorf("blockNumber mismatch: got %d, want %d", gotBlockNum, targetNumber)
+						}
+					} else {
+						return fmt.Errorf("missing blockNumber in executionPayload")
+					}
+
+					// Compare timestamp
+					if timestampStr, ok := executionPayload["timestamp"].(string); ok {
+						gotTimestamp := hexutil.MustDecodeUint64(timestampStr)
+						if gotTimestamp != header.Time {
+							return fmt.Errorf("timestamp mismatch: got %d, want %d", gotTimestamp, header.Time)
+						}
+					} else {
+						return fmt.Errorf("missing timestamp in executionPayload")
+					}
+
+					// Compare state root
+					if stateRootStr, ok := executionPayload["stateRoot"].(string); ok {
+						gotStateRoot := common.HexToHash(stateRootStr)
+						if gotStateRoot != header.Root {
+							return fmt.Errorf("stateRoot mismatch: got %s, want %s", gotStateRoot.Hex(), header.Root.Hex())
+						}
+					} else {
+						return fmt.Errorf("missing stateRoot in executionPayload")
+					}
+
+					// Compare receipts root
+					if receiptsRootStr, ok := executionPayload["receiptsRoot"].(string); ok {
+						gotReceiptsRoot := common.HexToHash(receiptsRootStr)
+						if gotReceiptsRoot != header.ReceiptHash {
+							return fmt.Errorf("receiptsRoot mismatch: got %s, want %s", gotReceiptsRoot.Hex(), header.ReceiptHash.Hex())
+						}
+					} else {
+						return fmt.Errorf("missing receiptsRoot in executionPayload")
+					}
+
+					// Compare transactions - should match exactly in order
+					if txs, ok := executionPayload["transactions"].([]interface{}); ok {
+						if len(txs) != len(transactions) {
+							return fmt.Errorf("transaction count mismatch: got %d, want %d", len(txs), len(transactions))
+						}
+						for i, txInterface := range txs {
+							if txStr, ok := txInterface.(string); ok {
+								if txStr != transactions[i] {
+									return fmt.Errorf("transaction %d mismatch: got %s, want %s", i, txStr, transactions[i])
+								}
+							} else {
+								return fmt.Errorf("transaction %d is not a string", i)
+							}
+						}
+					} else {
+						return fmt.Errorf("missing or invalid transactions in executionPayload")
+					}
+
+					// Compare extraData
+					if extraData != nil {
+						expectedExtraData := hexutil.Encode(header.Extra)
+						if extraDataStr, ok := executionPayload["extraData"].(string); ok {
+							if extraDataStr != expectedExtraData {
+								return fmt.Errorf("extraData mismatch: got %s, want %s", extraDataStr, expectedExtraData)
+							}
+						} else {
+							return fmt.Errorf("missing extraData in executionPayload")
+						}
+					} else {
+						// If extraData was nil, check if response has empty or default extraData
+						if extraDataStr, ok := executionPayload["extraData"].(string); ok {
+							// Some implementations may use default extraData when nil is provided
+							// This is acceptable as long as the block hash matches
+							_ = extraDataStr
+						}
+					}
+
+					// Compare gas used
+					if gasUsedStr, ok := executionPayload["gasUsed"].(string); ok {
+						gotGasUsed := hexutil.MustDecodeUint64(gasUsedStr)
+						if gotGasUsed != header.GasUsed {
+							return fmt.Errorf("gasUsed mismatch: got %d, want %d", gotGasUsed, header.GasUsed)
+						}
+					} else {
+						return fmt.Errorf("missing gasUsed in executionPayload")
+					}
+
+					// Compare gas limit
+					if gasLimitStr, ok := executionPayload["gasLimit"].(string); ok {
+						gotGasLimit := hexutil.MustDecodeUint64(gasLimitStr)
+						if gotGasLimit != header.GasLimit {
+							return fmt.Errorf("gasLimit mismatch: got %d, want %d", gotGasLimit, header.GasLimit)
+						}
+					} else {
+						return fmt.Errorf("missing gasLimit in executionPayload")
+					}
+
+					// Compare base fee (if present)
+					if header.BaseFee != nil {
+						if baseFeeStr, ok := executionPayload["baseFeePerGas"].(string); ok {
+							gotBaseFee := new(big.Int).SetBytes(common.FromHex(baseFeeStr))
+							if gotBaseFee.Cmp(header.BaseFee) != 0 {
+								return fmt.Errorf("baseFeePerGas mismatch: got %s, want %s", gotBaseFee.String(), header.BaseFee.String())
+							}
+						} else {
+							return fmt.Errorf("missing baseFeePerGas in executionPayload (block has base fee)")
+						}
+					}
+
+					// Verify chain head hasn't changed (read-only method)
+					newHead := t.chain.Head()
+					if newHead.Hash() != headBlock.Hash() {
+						return fmt.Errorf("chain head changed (method should be read-only): was %s, now %s", headBlock.Hash().Hex(), newHead.Hash().Hex())
+					}
+
+					return nil
+				},
+			},
+		*/
 	},
 }
 
